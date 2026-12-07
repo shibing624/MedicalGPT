@@ -284,6 +284,7 @@ DPO 数据（`data/reward/toolcall_dpo_zh_demo.jsonl`）：
 | `qwen`      | Qwen2.5/Qwen3/Qwen3.5 | `<tool_call>` XML格式 |
 | `qwen3`     | Qwen3 | 同 `qwen`，别名 |
 | `qwen3.5`   | Qwen3.5 | 同 `qwen`，别名 |
+| `qwen4`     | Qwen4 | `<tool_call><function=...>` XML格式 |
 | `glm4`      | GLM-4 | ChatGLM 工具格式 |
 | `llama3`    | LLaMA-3.x | JSON function call 格式 |
 | `mistral`   | Mistral | `[AVAILABLE_TOOLS]` 格式 |
@@ -329,6 +330,7 @@ bash scripts/run_dpo.sh
 | [Qwen2.5](https://github.com/QwenLM/Qwen2.5)                         | 0.5B/1.8B/4B/14B/72B        | q_proj,v_proj   | qwen      |
 | [Qwen3](https://huggingface.co/Qwen)                                  | 0.6B/1.7B/4B/8B/14B/32B/235B | q_proj,v_proj   | qwen3     |
 | [Qwen3.5](https://huggingface.co/collections/Qwen/qwen35) | 0.8B/2B/4B/9B/27B/35B/122B | q_proj,v_proj   | qwen3_5   |
+| [Qwen4](https://huggingface.co/Qwen/Qwen4-35B-A3B)                    | 35B-A3B                       | all / q_proj,v_proj | qwen4 |
 | [XVERSE](https://github.com/xverse-ai/XVERSE-13B)                    | 13B                           | query_key_value | xverse    |
 | [Yi](https://github.com/01-ai/Yi)                                    | 6B/34B                        | q_proj,v_proj   | yi        |
 

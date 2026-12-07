@@ -16,6 +16,7 @@ curl -X 'POST' 'http://0.0.0.0:8008/chat' \
 
 import argparse
 import os
+import sys
 from threading import Thread
 
 import torch
@@ -26,11 +27,17 @@ from peft import PeftModel
 from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
     TextIteratorStreamer,
     GenerationConfig,
 )
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from training.tool_utils import resolve_model_device_map, to_peft_device_map
+
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 @torch.inference_mode()
 def stream_generate_answer(
@@ -113,11 +120,13 @@ def main():
             args.tokenizer_path = args.base_model
 
         tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_path, trust_remote_code=True)
+        model_cfg = AutoConfig.from_pretrained(args.base_model, trust_remote_code=True)
+        resolved_device_map = resolve_model_device_map(model_cfg, 'auto', AutoModelForCausalLM, trust_remote_code=True)
         base_model = AutoModelForCausalLM.from_pretrained(
             args.base_model,
             torch_dtype=load_type,
             low_cpu_mem_usage=True,
-            device_map='auto',
+            device_map=resolved_device_map,
             trust_remote_code=True,
         )
         try:
@@ -134,7 +143,9 @@ def main():
                 base_model.resize_token_embeddings(tokenzier_vocab_size)
 
         if args.lora_model:
-            model = PeftModel.from_pretrained(base_model, args.lora_model, torch_dtype=load_type, device_map='auto')
+            model = PeftModel.from_pretrained(
+                base_model, args.lora_model, torch_dtype=load_type, device_map=to_peft_device_map(resolved_device_map)
+            )
             print("Loaded lora model")
         else:
             model = base_model

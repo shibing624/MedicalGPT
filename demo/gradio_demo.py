@@ -6,17 +6,25 @@
 pip install gradio>=3.50.2
 """
 import argparse
+import os
+import sys
 from threading import Thread
 
 import gradio as gr
 import torch
 from peft import PeftModel
 from transformers import (
+    AutoConfig,
     AutoTokenizer,
     AutoModelForCausalLM,
     GenerationConfig,
     TextIteratorStreamer,
 )
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from training.tool_utils import resolve_model_device_map, to_peft_device_map
+
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 def main():
     parser = argparse.ArgumentParser()
@@ -43,11 +51,13 @@ def main():
     if args.tokenizer_path is None:
         args.tokenizer_path = args.base_model
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_path, trust_remote_code=True)
+    model_cfg = AutoConfig.from_pretrained(args.base_model, trust_remote_code=True)
+    resolved_device_map = resolve_model_device_map(model_cfg, 'auto', AutoModelForCausalLM, trust_remote_code=True)
     base_model = AutoModelForCausalLM.from_pretrained(
         args.base_model,
         torch_dtype=load_type,
         low_cpu_mem_usage=True,
-        device_map='auto',
+        device_map=resolved_device_map,
         trust_remote_code=True,
     )
     try:
@@ -63,7 +73,9 @@ def main():
             print("Resize model embeddings to fit tokenizer")
             base_model.resize_token_embeddings(tokenzier_vocab_size)
     if args.lora_model:
-        model = PeftModel.from_pretrained(base_model, args.lora_model, torch_dtype=load_type, device_map='auto')
+        model = PeftModel.from_pretrained(
+            base_model, args.lora_model, torch_dtype=load_type, device_map=to_peft_device_map(resolved_device_map)
+        )
         print("loaded lora model")
     else:
         model = base_model

@@ -48,8 +48,10 @@ from transformers.utils.versions import require_version
 
 from transformers.integrations import is_deepspeed_zero3_enabled
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from training.tool_utils import get_tool_utils, FunctionCall, load_local_json_datasets
+from training.tool_utils import get_tool_utils, FunctionCall, load_local_json_datasets, resolve_model_device_map, to_peft_device_map
 from training.template import get_conv_template
+
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 try:
     import flash_attn  # noqa: F401
 
@@ -530,8 +532,15 @@ def main():
                         cur_text = tokenizer.apply_chat_template(
                             accumulated, tokenize=False, add_generation_prompt=True
                         )
-                        convs.append(cur_text[len(prev_text):])
-                        convs.append(br)
+                        prompt_chunk = cur_text[len(prev_text):]
+                        target_chunk = br
+                        if prompt_chunk.endswith("<think>"):
+                            if target_chunk.startswith("<think>"):
+                                target_chunk = target_chunk[len("<think>"):]
+                            elif "</think>" not in target_chunk:
+                                target_chunk = "</think>" + target_chunk
+                        convs.append(prompt_chunk)
+                        convs.append(target_chunk)
                         accumulated.append({"role": "assistant", "content": br})
                         prev_text = tokenizer.apply_chat_template(
                             accumulated, tokenize=False, add_generation_prompt=False
@@ -695,7 +704,9 @@ def main():
 
         # Set FlashAttention-2
         if model_args.flash_attn:
-            if is_flash_attn_2_available:
+            if getattr(config, "model_type", None) == "qwen4_moe":
+                logger.warning("qwen4_moe does not support FlashAttention-2 yet; using default attention.")
+            elif is_flash_attn_2_available:
                 config_kwargs["use_flash_attention_2"] = True
                 logger.info("Using FlashAttention-2 for faster training and inference.")
             else:
@@ -729,26 +740,31 @@ def main():
                         load_in_4bit=True,
                         bnb_4bit_compute_dtype=torch_dtype,
                         bnb_4bit_use_double_quant=True,
-                        bnb_4bit_quant_type="nf4"
+                        bnb_4bit_quant_type="nf4",
+                        llm_int8_enable_fp32_cpu_offload=(getattr(config, "model_type", None) == "qwen4_moe"),
                     )
                 else:
                     quantization_config = BitsAndBytesConfig(
                         load_in_4bit=True,
                         bnb_4bit_compute_dtype=torch_dtype,
+                        llm_int8_enable_fp32_cpu_offload=(getattr(config, "model_type", None) == "qwen4_moe"),
                     )
 
+        resolved_device_map = resolve_model_device_map(
+            config, model_args.device_map, AutoModelForCausalLM, model_args.trust_remote_code
+        )
         model_kwargs = {
             "config": config,
             "torch_dtype": torch_dtype,
             "trust_remote_code": model_args.trust_remote_code,
             "quantization_config": quantization_config,
             "low_cpu_mem_usage": True,  # 减少CPU内存使用
-            "device_map": model_args.device_map,
+            "device_map": resolved_device_map,
         }
 
         # 设置device_map
         num_gpus = torch.cuda.device_count()
-        if model_args.device_map == 'auto':
+        if model_args.device_map == 'auto' and isinstance(resolved_device_map, str):
             if num_gpus > 1 and not ddp:
                 # 大模型多GPU：使用auto进行张量并行
                 model_kwargs["device_map"] = "auto"
@@ -866,6 +882,13 @@ def main():
             from deepspeed.utils import set_z3_leaf_modules
             from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
             set_z3_leaf_modules(model, [Qwen3_5MoeSparseMoeBlock])
+
+        # Patch Qwen4 MoE module
+        if getattr(config, "model_type", None) == "qwen4_moe" and is_deepspeed_zero3_enabled():
+            require_version("deepspeed>=0.13.0", "To fix: pip install deepspeed>=0.13.0")
+            from deepspeed.utils import set_z3_leaf_modules
+            from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextSparseMoeBlock
+            set_z3_leaf_modules(model, [Qwen4MoeTextSparseMoeBlock])
     else:
         raise ValueError(f"Error, model_name_or_path is None, SFT must be loaded from a pre-trained model")
 
@@ -883,7 +906,9 @@ def main():
         # Load LoRA model
         if script_args.peft_path is not None:
             logger.info(f"Peft from pre-trained model: {script_args.peft_path}")
-            model = PeftModel.from_pretrained(model, script_args.peft_path, is_trainable=True)
+            model = PeftModel.from_pretrained(
+                model, script_args.peft_path, is_trainable=True, device_map=to_peft_device_map(resolved_device_map)
+            )
         else:
             logger.info("Init new peft model")
             if load_in_8bit or load_in_4bit:
@@ -950,9 +975,11 @@ def main():
             sample = next(iter(trainer.get_train_dataloader()))
             logger.debug(f"Train dataloader example: {sample}")
             logger.debug(f"input_ids:\n{list(sample['input_ids'])[:3]}, \nlabels:\n{list(sample['labels'])[:3]}")
-            logger.debug(f"Decode input_ids[0]:\n{tokenizer.decode(sample['input_ids'][0])}")
+            sample_input_ids = sample['input_ids'][0].tolist()
+            sample_labels = sample['labels'][0].tolist()
+            logger.debug(f"Decode input_ids[0]:\n{tokenizer.decode(sample_input_ids)}")
             replaced_labels = [label if label != IGNORE_INDEX else tokenizer.pad_token_id for label in
-                               sample['labels'][0]]
+                               sample_labels]
             logger.debug(f"Decode labels[0]:\n{tokenizer.decode(replaced_labels)}")
         checkpoint = None
         if training_args.resume_from_checkpoint is not None:

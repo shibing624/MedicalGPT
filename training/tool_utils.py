@@ -320,6 +320,136 @@ TOOLS = {
 }
 
 
+class Qwen4ToolUtils(ToolUtils):
+    r"""
+    Qwen4 XML tool using template.
+    """
+
+    @staticmethod
+    def tool_formatter(tools: List[Dict[str, Any]]) -> str:
+        tool_text = ""
+        for tool in tools:
+            wrapped_tool = {"type": "function", "function": tool}
+            tool_text += "\n" + json.dumps(wrapped_tool, ensure_ascii=False)
+        return (
+            "\n\n# Tools\n\nYou may call one or more functions to assist with the user query.\n\n"
+            "You are provided with function signatures within <tools></tools> XML tags:\n"
+            f"<tools>{tool_text}\n</tools>\n\n"
+            "If you choose to call a function, use exactly this format:\n"
+            "<tool_call>\n<function=function_name>\n<parameter=arg_name>\narg_value\n"
+            "</parameter>\n</function>\n</tool_call>"
+        )
+
+    @staticmethod
+    def function_formatter(functions: List["FunctionCall"]) -> str:
+        function_texts = []
+        for name, arguments in functions:
+            args_obj = json.loads(arguments) if isinstance(arguments, str) and arguments.strip() else (arguments or {})
+            lines = [f"<tool_call>\n<function={name}>"]
+            if isinstance(args_obj, dict):
+                for k, v in args_obj.items():
+                    val_str = v if isinstance(v, str) else json.dumps(v, ensure_ascii=False)
+                    lines.append(f"<parameter={k}>\n{val_str}\n</parameter>")
+            lines.append("</function>\n</tool_call>")
+            function_texts.append("\n".join(lines))
+        return "\n".join(function_texts)
+
+    @staticmethod
+    def tool_extractor(content: str) -> Union[str, List["FunctionCall"]]:
+        call_re = re.compile(
+            r"<tool_call>\s*<function=([^>\r\n]+)>\s*(.*?)</function>\s*</tool_call>",
+            re.DOTALL,
+        )
+        param_re = re.compile(
+            r"<parameter=([^>\r\n]+)>\r?\n(.*?)\r?\n</parameter>",
+            re.DOTALL,
+        )
+        matches = call_re.findall(content)
+        if not matches:
+            return content
+        results = []
+        for name, body in matches:
+            args = {}
+            for k, v in param_re.findall(body):
+                try:
+                    args[k.strip()] = json.loads(v)
+                except (json.JSONDecodeError, TypeError, ValueError):
+                    args[k.strip()] = v
+            results.append(FunctionCall(name.strip(), json.dumps(args, ensure_ascii=False)))
+        return results
+
+
+TOOLS["qwen4"] = Qwen4ToolUtils()
+
+
+def resolve_model_device_map(config, device_map, model_cls=None, trust_remote_code=True):
+    """Build a single-GPU-safe device_map for Qwen4-MoE models with large PLE n-gram tables.
+
+    Qwen4-35B-A3B stores a ~38 GiB PLE n-gram embedding table (`ple.ple_embedding.ngram_embedding`)
+    inside layer 1. On a single GPU with <115 GiB VRAM (e.g. 96 GiB H20), `device_map="auto"`
+    places layer 1 on GPU 0 and offloads upper layers + lm_head to CPU. Pinning only
+    `ngram_embedding` to CPU keeps all decoder layers and `lm_head` on GPU 0.
+    """
+    if device_map != "auto" or getattr(config, "model_type", None) != "qwen4_moe":
+        return device_map
+    import torch
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
+        return device_map
+    if torch.cuda.get_device_properties(0).total_memory >= 115 * 1024 ** 3:
+        return device_map
+
+    from accelerate import init_empty_weights
+    from transformers import AutoModelForCausalLM
+
+    cls = model_cls or AutoModelForCausalLM
+    with init_empty_weights():
+        empty_model = cls.from_config(config, trust_remote_code=trust_remote_code)
+
+    if hasattr(empty_model.model, "language_model"):
+        prefix = "model.language_model"
+        text_model = empty_model.model.language_model
+    else:
+        prefix = "model"
+        text_model = empty_model.model
+
+    custom_map = {}
+    for name, _ in empty_model.model.named_children():
+        if name not in ("layers", "language_model"):
+            custom_map[f"model.{name}"] = 0
+    if hasattr(empty_model.model, "language_model"):
+        for name, _ in text_model.named_children():
+            if name != "layers":
+                custom_map[f"{prefix}.{name}"] = 0
+    if hasattr(empty_model, "lm_head"):
+        custom_map["lm_head"] = 0
+
+    for i, layer in enumerate(text_model.layers):
+        if hasattr(layer, "ple"):
+            for sub_name, _ in layer.named_children():
+                if sub_name == "ple":
+                    for ple_sub, _ in layer.ple.named_children():
+                        if ple_sub == "ple_embedding":
+                            for emb_name, _ in layer.ple.ple_embedding.named_parameters():
+                                custom_map[f"{prefix}.layers.{i}.ple.ple_embedding.{emb_name}"] = "cpu"
+                            for buf_name, _ in layer.ple.ple_embedding.named_buffers():
+                                custom_map[f"{prefix}.layers.{i}.ple.ple_embedding.{buf_name}"] = 0
+                        else:
+                            custom_map[f"{prefix}.layers.{i}.ple.{ple_sub}"] = 0
+                else:
+                    custom_map[f"{prefix}.layers.{i}.{sub_name}"] = 0
+        else:
+            custom_map[f"{prefix}.layers.{i}"] = 0
+
+    return custom_map
+
+
+def to_peft_device_map(device_map):
+    """Prefix a base-model device_map with `base_model.model.` for PeftModel.from_pretrained."""
+    if isinstance(device_map, dict):
+        return {f"base_model.model.{k}": v for k, v in device_map.items()}
+    return device_map
+
+
 def get_tool_utils(name: str) -> "ToolUtils":
     tool_utils = TOOLS.get(name, None)
     if tool_utils is None:

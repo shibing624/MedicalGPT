@@ -618,6 +618,36 @@ register_conv_template(
     )
 )
 
+"""Qwen4 template (ChatML format with adaptive thinking)
+Supports: https://huggingface.co/Qwen/Qwen4-35B-A3B
+"""
+register_conv_template(
+    Conversation(
+        name="qwen4",
+        system_prompt="<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n",
+        messages=[],
+        roles=("user", "assistant"),
+        prompt="<|im_start|>user\n{query}<|im_end|>\n<|im_start|>assistant\n<think>",
+        sep="\n",
+        stop_str="<|im_end|>",
+    )
+)
+
+"""Qwen4 no-think template
+Use this template to disable thinking mode for Qwen4 models.
+"""
+register_conv_template(
+    Conversation(
+        name="qwen4_nothink",
+        system_prompt="<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n",
+        messages=[],
+        roles=("user", "assistant"),
+        prompt="<|im_start|>user\n{query}<|im_end|>\n<|im_start|>assistant\n<think></think>",
+        sep="\n",
+        stop_str="<|im_end|>",
+    )
+)
+
 
 def get_conv_template(name: str) -> Conversation:
     """Get a conversation template."""

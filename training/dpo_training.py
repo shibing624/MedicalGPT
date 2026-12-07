@@ -26,11 +26,12 @@ from transformers.integrations import is_deepspeed_zero3_enabled
 from trl import DPOTrainer, DPOConfig
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from training.tool_utils import get_tool_utils, FunctionCall, load_local_json_datasets
+from training.tool_utils import get_tool_utils, FunctionCall, load_local_json_datasets, resolve_model_device_map
 from training.template import get_conv_template
 
 os.environ["TOKENIZERS_PARALLELISM"] = "FALSE"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 
 @dataclass
@@ -397,6 +398,15 @@ def main():
             prompt = _build_prompt_from_conversations(
                 source, tools_json, "", args.tool_format
             )
+            if prompt.endswith("<think>"):
+                if chosen_text.startswith("<think>"):
+                    chosen_text = chosen_text[len("<think>"):]
+                elif "</think>" not in chosen_text:
+                    chosen_text = "</think>" + chosen_text
+                if rejected_text.startswith("<think>"):
+                    rejected_text = rejected_text[len("<think>"):]
+                elif "</think>" not in rejected_text:
+                    rejected_text = "</think>" + rejected_text
             prompts.append(prompt)
             chosen_list.append(chosen_text)
             rejected_list.append(rejected_text)
@@ -491,12 +501,15 @@ def main():
     )
     if args.load_in_4bit or args.load_in_8bit:
         logger.info(f"Quantizing model, load_in_4bit: {args.load_in_4bit}, load_in_8bit: {args.load_in_8bit}")
+    resolved_device_map = resolve_model_device_map(
+        config, args.device_map, AutoModelForCausalLM, args.trust_remote_code
+    )
     model = AutoModelForCausalLM.from_pretrained(
         args.model_name_or_path,
         config=config,
         dtype=torch_dtype,
         low_cpu_mem_usage=(not is_deepspeed_zero3_enabled()),
-        device_map=args.device_map,
+        device_map=resolved_device_map,
         trust_remote_code=args.trust_remote_code,
         quantization_config=BitsAndBytesConfig(
             load_in_4bit=args.load_in_4bit,
@@ -504,6 +517,7 @@ def main():
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=torch_dtype,
+            llm_int8_enable_fp32_cpu_offload=(getattr(config, "model_type", None) == "qwen4_moe"),
         ) if args.qlora else None,
     )
 
@@ -528,9 +542,10 @@ def main():
         from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
         set_z3_leaf_modules(model, [Qwen3_5MoeSparseMoeBlock])
 
-    # fixed FP16 ValueError
-    for param in filter(lambda p: p.requires_grad, model.parameters()):
-        param.data = param.data.to(torch.float32)
+    if getattr(config, "model_type", None) == "qwen4_moe" and is_deepspeed_zero3_enabled():
+        from deepspeed.utils import set_z3_leaf_modules
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextSparseMoeBlock
+        set_z3_leaf_modules(model, [Qwen4MoeTextSparseMoeBlock])
 
     # Initialize our Trainer
     if args.gradient_checkpointing:
@@ -589,6 +604,9 @@ def main():
         processing_class=tokenizer,
         peft_config=peft_config if args.use_peft else None,
     )
+    if args.use_peft or args.fp16:
+        for param in filter(lambda p: p.requires_grad, trainer.model.parameters()):
+            param.data = param.data.to(torch.float32)
     print_trainable_parameters(trainer.model)
 
     # Training

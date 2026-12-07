@@ -8,18 +8,25 @@ python3 demo/inference.py --base_model Qwen/Qwen3.5-2B --lora_model outputs-sft-
 import argparse
 import json
 import os
+import sys
 from threading import Thread
 
 import torch
 from peft import PeftModel
 from tqdm import tqdm
 from transformers import (
+    AutoConfig,
     AutoModelForCausalLM,
     AutoTokenizer,
     TextIteratorStreamer,
     GenerationConfig,
     BitsAndBytesConfig,
 )
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from training.tool_utils import resolve_model_device_map, to_peft_device_map
+
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 
 @torch.inference_mode()
@@ -148,11 +155,13 @@ def main():
         args.tokenizer_path = args.base_model
 
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_path, trust_remote_code=True, padding_side='left')
+    model_cfg = AutoConfig.from_pretrained(args.base_model, trust_remote_code=True)
+    resolved_device_map = resolve_model_device_map(model_cfg, 'auto', AutoModelForCausalLM, trust_remote_code=True)
     config_kwargs = {
         "trust_remote_code": True,
         "torch_dtype": load_type,
         "low_cpu_mem_usage": True,
-        "device_map": 'auto',
+        "device_map": resolved_device_map,
     }
     if args.load_in_8bit:
         config_kwargs['quantization_config'] = BitsAndBytesConfig(load_in_8bit=True)
@@ -160,6 +169,7 @@ def main():
         config_kwargs['quantization_config'] = BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_compute_dtype=load_type,
+            llm_int8_enable_fp32_cpu_offload=(getattr(model_cfg, "model_type", None) == "qwen4_moe"),
         )
     base_model = AutoModelForCausalLM.from_pretrained(args.base_model, **config_kwargs)
     try:
@@ -176,7 +186,9 @@ def main():
             base_model.resize_token_embeddings(tokenzier_vocab_size)
 
     if args.lora_model:
-        model = PeftModel.from_pretrained(base_model, args.lora_model, torch_dtype=load_type, device_map='auto')
+        model = PeftModel.from_pretrained(
+            base_model, args.lora_model, torch_dtype=load_type, device_map=to_peft_device_map(resolved_device_map)
+        )
         print("Loaded LoRA model")
     else:
         model = base_model
@@ -194,7 +206,7 @@ def main():
 
     # Chat
     system_prompt = args.system_prompt
-    stop_str = args.stop_str or "</s>"  # Use default stop string
+    stop_str = args.stop_str or tokenizer.eos_token or "</s>"  # Use default stop string
 
     if args.interactive:
         print("Welcome to the CLI application, use `clear` to remove the history, use `exit` to exit the application.")

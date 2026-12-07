@@ -4,6 +4,7 @@
 @description: Train R1 model with GRPO rl algo.
 """
 import os
+import sys
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, Optional
@@ -21,6 +22,10 @@ from math_verify import LatexExtractionConfig, parse, verify
 
 os.environ["TOKENIZERS_PARALLELISM"] = "FALSE"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+os.environ.setdefault("USE_HUB_KERNELS", "0")
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from training.tool_utils import resolve_model_device_map
 
 
 @dataclass
@@ -315,13 +320,23 @@ def grpo_train(
     except Exception:
         config = None
 
+    model_type = getattr(config, "model_type", None) if config else None
+    if model_type == "qwen4_moe":
+        if model_kwargs.get("attn_implementation") == "flash_attention_2":
+            logger.warning("qwen4_moe does not support FlashAttention-2 yet; falling back to sdpa.")
+            model_kwargs["attn_implementation"] = "sdpa"
+        if model_kwargs.get("device_map") == "auto":
+            model_kwargs["device_map"] = resolve_model_device_map(
+                config, "auto", AutoModelForCausalLM, model_args.trust_remote_code
+            )
+
     model = AutoModelForCausalLM.from_pretrained(
         model_args.model_name_or_path,
         **model_kwargs,
     )
 
     # Patch MoE modules for DeepSpeed ZeRO-3
-    model_type = getattr(config, "model_type", None) if config else getattr(model.config, "model_type", None)
+    model_type = model_type or getattr(model.config, "model_type", None)
     if model_type == "mixtral" and is_deepspeed_zero3_enabled():
         from deepspeed.utils import set_z3_leaf_modules
         from transformers.models.mixtral.modeling_mixtral import MixtralSparseMoeBlock
@@ -341,6 +356,11 @@ def grpo_train(
         from deepspeed.utils import set_z3_leaf_modules
         from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
         set_z3_leaf_modules(model, [Qwen3_5MoeSparseMoeBlock])
+
+    if model_type == "qwen4_moe" and is_deepspeed_zero3_enabled():
+        from deepspeed.utils import set_z3_leaf_modules
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextSparseMoeBlock
+        set_z3_leaf_modules(model, [Qwen4MoeTextSparseMoeBlock])
 
     if is_main_process and hasattr(model, 'hf_device_map'):
         logger.info(f"Model Device Map: {model.hf_device_map.items()}")

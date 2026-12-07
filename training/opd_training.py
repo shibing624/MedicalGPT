@@ -32,10 +32,11 @@ except ImportError as exc:
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from training.template import Conversation, get_conv_template
-from training.tool_utils import FunctionCall, get_tool_utils, load_local_json_datasets
+from training.tool_utils import FunctionCall, get_tool_utils, load_local_json_datasets, resolve_model_device_map, to_peft_device_map
 
 os.environ["TOKENIZERS_PARALLELISM"] = "FALSE"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 
 @dataclass
@@ -456,7 +457,12 @@ def prepare_dataset_split(
 ):
     needs_manual_template = prompt_template is not None
     if prompt_template is None and tokenizer.chat_template is None:
-        raise ValueError("Tokenizer does not provide chat_template. Please pass --template_name for OPD training.")
+        try:
+            tokenizer.apply_chat_template([{"role": "user", "content": ""}], tokenize=False)
+        except Exception as exc:
+            raise ValueError(
+                "Tokenizer does not provide chat_template. Please pass --template_name for OPD training."
+            ) from exc
 
     def preprocess_function(examples):
         normalized = normalize_messages_batch(examples, script_args.tool_format)
@@ -528,18 +534,32 @@ def load_student_model(model_args: ModelArguments, training_args: GKDConfig, scr
         "trust_remote_code": model_args.trust_remote_code,
         "quantization_config": quantization_config,
         "low_cpu_mem_usage": True,
-        "device_map": device_map,
+        "device_map": resolve_model_device_map(
+            config, device_map, AutoModelForCausalLM, model_args.trust_remote_code
+        ),
         "cache_dir": model_args.cache_dir,
         "revision": model_args.model_revision,
         "token": model_args.hf_hub_token,
     }
     if model_args.flash_attn:
-        model_kwargs["use_flash_attention_2"] = True
+        if getattr(config, "model_type", None) == "qwen4_moe":
+            logger.warning("qwen4_moe does not support FlashAttention-2 yet; using default attention.")
+        else:
+            model_kwargs["use_flash_attention_2"] = True
     model = AutoModelForCausalLM.from_pretrained(model_args.model_name_or_path, **model_kwargs)
+    if getattr(config, "model_type", None) == "qwen4_moe" and is_deepspeed_zero3_enabled():
+        from deepspeed.utils import set_z3_leaf_modules
+        from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextSparseMoeBlock
+        set_z3_leaf_modules(model, [Qwen4MoeTextSparseMoeBlock])
 
     if script_args.use_peft:
         if script_args.peft_path is not None:
-            model = PeftModel.from_pretrained(model, script_args.peft_path, is_trainable=True)
+            model = PeftModel.from_pretrained(
+                model,
+                script_args.peft_path,
+                is_trainable=True,
+                device_map=to_peft_device_map(model_kwargs["device_map"]),
+            )
         else:
             if quantization_config is not None:
                 model = prepare_model_for_kbit_training(model, training_args.gradient_checkpointing)
@@ -590,6 +610,16 @@ def load_teacher_model(
         script_args.teacher_load_in_8bit,
         False,
         torch_dtype,
+    )
+    teacher_config = AutoConfig.from_pretrained(
+        teacher_model_name_or_path,
+        trust_remote_code=model_args.trust_remote_code,
+        cache_dir=model_args.cache_dir,
+        revision=model_args.model_revision,
+        token=model_args.hf_hub_token,
+    )
+    teacher_device_map = resolve_model_device_map(
+        teacher_config, teacher_device_map, AutoModelForCausalLM, model_args.trust_remote_code
     )
     teacher_model = AutoModelForCausalLM.from_pretrained(
         teacher_model_name_or_path,

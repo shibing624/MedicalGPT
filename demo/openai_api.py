@@ -7,6 +7,8 @@
 import base64
 import copy
 import json
+import os
+import sys
 import time
 from argparse import ArgumentParser
 from contextlib import asynccontextmanager
@@ -23,8 +25,13 @@ from pydantic import BaseModel, Field
 from starlette.middleware.base import BaseHTTPMiddleware
 from starlette.requests import Request
 from starlette.responses import Response
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoConfig, AutoModelForCausalLM, AutoTokenizer
 from transformers import GenerationConfig, TextIteratorStreamer
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from training.tool_utils import resolve_model_device_map, to_peft_device_map
+
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 class BasicAuthMiddleware(BaseHTTPMiddleware):
 
@@ -580,7 +587,8 @@ if __name__ == '__main__':
     if args.cpu_only:
         device_map = 'cpu'
     else:
-        device_map = 'auto'
+        model_cfg = AutoConfig.from_pretrained(args.base_model, trust_remote_code=True)
+        device_map = resolve_model_device_map(model_cfg, 'auto', AutoModelForCausalLM, trust_remote_code=True)
     model = AutoModelForCausalLM.from_pretrained(
         args.base_model,
         device_map=device_map,
@@ -590,7 +598,7 @@ if __name__ == '__main__':
     if args.lora_model:
         from peft import PeftModel
 
-        model = PeftModel.from_pretrained(model, args.lora_model, device_map=device_map)
+        model = PeftModel.from_pretrained(model, args.lora_model, device_map=to_peft_device_map(device_map))
         logger.debug(f'Loaded LORA model: {args.lora_model}')
 
     model = model.eval()

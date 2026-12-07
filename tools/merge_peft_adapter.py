@@ -15,9 +15,12 @@ import argparse
 import glob
 import os
 import shutil
+import sys
+import tempfile
 
 import torch
-from peft import PeftModel, PeftConfig
+from peft import PeftModel, PeftConfig, load_peft_weights
+from safetensors.torch import save_file
 from transformers import (
     AutoTokenizer,
     AutoConfig,
@@ -25,6 +28,11 @@ from transformers import (
     AutoModelForImageTextToText,
     AutoModelForSequenceClassification,
 )
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from training.tool_utils import resolve_model_device_map, to_peft_device_map
+
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 
 def _overwrite_tokenizer_files_from_base(base_dir: str, output_dir: str):
@@ -45,9 +53,10 @@ def _overwrite_tokenizer_files_from_base(base_dir: str, output_dir: str):
         'merges.txt',
         'configuration.json',
         'generation_config.json',
+        'processor_config.json',
     ]
-    # 也复制 tokenizer.model 等二进制文件
-    for pattern in ['tokenizer.model', 'tokenizer.model.*']:
+    # 也复制 tokenizer.model 等二进制文件和自定义 tokenizer/processor Python 文件
+    for pattern in ['tokenizer.model', 'tokenizer.model.*', '*.py']:
         for f in glob.glob(os.path.join(base_dir, pattern)):
             files_to_copy.append(os.path.basename(f))
 
@@ -58,8 +67,49 @@ def _overwrite_tokenizer_files_from_base(base_dir: str, output_dir: str):
         if os.path.isfile(src):
             shutil.copy2(src, dst)
             copied.append(fname)
+    compat_src = os.path.join(base_dir, 'tokenizer-compat')
+    compat_dst = os.path.join(output_dir, 'tokenizer-compat')
+    if os.path.isdir(compat_src):
+        shutil.copytree(compat_src, compat_dst, dirs_exist_ok=True)
+        copied.append('tokenizer-compat/')
     if copied:
         print(f"Copied tokenizer/config files from {base_dir}: {copied}")
+
+
+def _maybe_remap_causal_lora_for_vlm(lora_model_path: str, tmp_dir: str) -> str:
+    """如果 LoRA 是在 AutoModelForCausalLM 下训练的（key 为 base_model.model.model.layers...），
+    而合并底模加载的是 AutoModelForImageTextToText（key 为 base_model.model.model.language_model.layers...），
+    则将 adapter 权重 key 重映射后写入 tmp_dir，避免静默漏合并。
+    """
+    weights = load_peft_weights(lora_model_path)
+    needs_remap = any(
+        k.startswith("base_model.model.model.")
+        and not k.startswith("base_model.model.model.language_model.")
+        and not k.startswith("base_model.model.model.visual.")
+        for k in weights
+    )
+    if not needs_remap:
+        return lora_model_path
+
+    remapped = {}
+    for k, v in weights.items():
+        if (
+            k.startswith("base_model.model.model.")
+            and not k.startswith("base_model.model.model.language_model.")
+            and not k.startswith("base_model.model.model.visual.")
+        ):
+            new_k = "base_model.model.model.language_model." + k[len("base_model.model.model."):]
+            remapped[new_k] = v
+        else:
+            remapped[k] = v
+
+    os.makedirs(tmp_dir, exist_ok=True)
+    cfg_src = os.path.join(lora_model_path, "adapter_config.json")
+    if os.path.isfile(cfg_src):
+        shutil.copy2(cfg_src, os.path.join(tmp_dir, "adapter_config.json"))
+    save_file(remapped, os.path.join(tmp_dir, "adapter_model.safetensors"))
+    print("Remapped CausalLM LoRA keys to ImageTextToText language_model hierarchy.")
+    return tmp_dir
 
 
 def main():
@@ -83,6 +133,8 @@ def main():
     print(f"Base model: {base_model_path}")
     print(f"LoRA model: {lora_model_path}")
     peft_config = PeftConfig.from_pretrained(lora_model_path)
+    is_conditional = False
+    resolved_device_map = "auto"
 
     if peft_config.task_type == "SEQ_CLS":
         print("Loading LoRA for sequence classification model")
@@ -103,19 +155,25 @@ def main():
         is_conditional = any('ConditionalGeneration' in a for a in archs)
         if is_conditional:
             print(f"Loading LoRA for conditional generation model (archs={archs})")
+            resolved_device_map = resolve_model_device_map(
+                base_cfg, "auto", AutoModelForImageTextToText, trust_remote_code=True
+            )
             base_model = AutoModelForImageTextToText.from_pretrained(
                 base_model_path,
                 torch_dtype='auto',
                 trust_remote_code=True,
-                device_map="auto",
+                device_map=resolved_device_map,
             )
         else:
             print(f"Loading LoRA for causal language model (archs={archs})")
+            resolved_device_map = resolve_model_device_map(
+                base_cfg, "auto", AutoModelForCausalLM, trust_remote_code=True
+            )
             base_model = AutoModelForCausalLM.from_pretrained(
                 base_model_path,
                 torch_dtype='auto',
                 trust_remote_code=True,
-                device_map="auto",
+                device_map=resolved_device_map,
             )
     if args.tokenizer_path:
         tokenizer = AutoTokenizer.from_pretrained(args.tokenizer_path, trust_remote_code=True)
@@ -127,15 +185,21 @@ def main():
             base_model.resize_token_embeddings(len(tokenizer))
             print(f"Resize vocabulary size {base_model_token_size} to {len(tokenizer)}")
 
-    new_model = PeftModel.from_pretrained(
-        base_model,
-        lora_model_path,
-        device_map="auto",
-        torch_dtype='auto',
-    )
-    new_model.eval()
-    print(f"Merging with merge_and_unload...")
-    base_model = new_model.merge_and_unload()
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        effective_lora_path = (
+            _maybe_remap_causal_lora_for_vlm(lora_model_path, tmp_dir)
+            if is_conditional
+            else lora_model_path
+        )
+        new_model = PeftModel.from_pretrained(
+            base_model,
+            effective_lora_path,
+            device_map=to_peft_device_map(resolved_device_map),
+            torch_dtype='auto',
+        )
+        new_model.eval()
+        print(f"Merging with merge_and_unload...")
+        base_model = new_model.merge_and_unload()
 
     print("Saving to Hugging Face format...")
     tokenizer.save_pretrained(output_dir)

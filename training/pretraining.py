@@ -19,6 +19,7 @@ part of this code is adapted from https://github.com/huggingface/transformers/bl
 """
 import math
 import os
+import sys
 from dataclasses import dataclass, field
 from glob import glob
 from typing import Optional, List, Dict, Any, Mapping
@@ -42,6 +43,11 @@ from transformers import (
 from transformers.trainer import TRAINING_ARGS_NAME
 from transformers.utils.versions import require_version
 from transformers.integrations import is_deepspeed_zero3_enabled
+
+sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from training.tool_utils import resolve_model_device_map, to_peft_device_map
+
+os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 
 @dataclass
@@ -655,19 +661,24 @@ def main():
                         bnb_4bit_use_double_quant=True,
                         bnb_4bit_quant_type="nf4",
                         bnb_4bit_compute_dtype=torch_dtype,
+                        llm_int8_enable_fp32_cpu_offload=(getattr(config, "model_type", None) == "qwen4_moe"),
                     )
                 else:
                     config_kwargs['quantization_config'] = BitsAndBytesConfig(
                         load_in_4bit=True,
                         bnb_4bit_compute_dtype=torch_dtype,
+                        llm_int8_enable_fp32_cpu_offload=(getattr(config, "model_type", None) == "qwen4_moe"),
                     )
 
+        resolved_device_map = resolve_model_device_map(
+            config, model_args.device_map, AutoModelForCausalLM, model_args.trust_remote_code
+        )
         model = AutoModelForCausalLM.from_pretrained(
             model_args.model_name_or_path,
             config=config,
             torch_dtype=torch_dtype,
             low_cpu_mem_usage=(not is_deepspeed_zero3_enabled()),
-            device_map=model_args.device_map,
+            device_map=resolved_device_map,
             **config_kwargs,
         )
 
@@ -694,6 +705,12 @@ def main():
             from deepspeed.utils import set_z3_leaf_modules
             from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeSparseMoeBlock
             set_z3_leaf_modules(model, [Qwen3_5MoeSparseMoeBlock])
+
+        # Patch Qwen4 MoE module for DeepSpeed ZeRO-3
+        if getattr(config, "model_type", None) == "qwen4_moe" and is_deepspeed_zero3_enabled():
+            from deepspeed.utils import set_z3_leaf_modules
+            from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextSparseMoeBlock
+            set_z3_leaf_modules(model, [Qwen4MoeTextSparseMoeBlock])
     else:
         raise ValueError(f"Error, model_name_or_path is None, Continue PT must be loaded from a pre-trained model")
 
@@ -701,7 +718,9 @@ def main():
         logger.info("Fine-tuning method: LoRA(PEFT)")
         if script_args.peft_path is not None:
             logger.info(f"Peft from pre-trained model: {script_args.peft_path}")
-            model = PeftModel.from_pretrained(model, script_args.peft_path, is_trainable=True)
+            model = PeftModel.from_pretrained(
+                model, script_args.peft_path, is_trainable=True, device_map=to_peft_device_map(resolved_device_map)
+            )
         else:
             logger.info("Init new peft model")
             if load_in_8bit or load_in_4bit:
