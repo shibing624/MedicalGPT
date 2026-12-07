@@ -39,7 +39,7 @@ Training MedicalGPT model：
 - Stage 5: Agent Finetuning, support Agent function call formatting with `--tool_format` argument during SFT stage. We support various models like Qwen, Mistral, LLaMA3, GLM4 and more.
 
 ## 🔥 News
-[2026/12/07] v2.8: Added **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** support across PT/SFT/DPO/ORPO/GRPO/OPD training, LoRA merging and inference; added `qwen4` / `qwen4_nothink` templates and `qwen4` XML tool format; added automatic CPU offload for the ~38GB PLE `ngram_embedding` on single 96GB GPUs and aligned QSA Indexer, cuDNN SDPA, grouped_mm MoE and quantization skip rules with `ms-swift`/`trl`.
+[2026/12/07] v2.8: Added **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** support across PT/SFT/DPO/ORPO/GRPO/OPD training, LoRA merging and inference; added `qwen4` / `qwen4_nothink` templates and `qwen4` XML tool format; added automatic CPU offload for the ~38GB PLE `ngram_embedding` on single 96GB GPUs and aligned QSA Indexer, cuDNN SDPA, grouped_mm MoE and quantization skip rules with `ms-swift`/`trl`. See [Release-v2.8](https://github.com/shibing624/MedicalGPT/releases/tag/2.8.0).
 
 [2026/04/20] v2.7: Added standalone **OPD (On-Policy Distillation)** via `training/opd_training.py` and `scripts/run_opd.sh`.
 

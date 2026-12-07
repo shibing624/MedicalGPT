@@ -33,7 +33,7 @@ and standalone OPD(On-Policy Distillation).
 - ORPO方法来自论文[ORPO: Monolithic Preference Optimization without Reference Model](https://arxiv.org/abs/2403.07691)
 
 ## 🔥 News
-[2026/12/07] v2.8版本：支持了 **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** 模型全流程训练（PT/SFT/DPO/ORPO/GRPO/OPD）、LoRA 合并与推理部署；新增 `qwen4`、`qwen4_nothink` 对话模板与 `qwen4` XML 工具调用格式；针对单卡 96GB GPU 自动将 ~38GB PLE `ngram_embedding` offload 至 CPU 并对齐 `ms-swift`/`trl` 的 QSA Indexer、cuDNN SDPA、grouped_mm MoE 与量化跳过策略
+[2026/12/07] v2.8版本：支持了 **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** 模型全流程训练（PT/SFT/DPO/ORPO/GRPO/OPD）、LoRA 合并与推理部署；新增 `qwen4`、`qwen4_nothink` 对话模板与 `qwen4` XML 工具调用格式；针对单卡 96GB GPU 自动将 ~38GB PLE `ngram_embedding` offload 至 CPU 并对齐 `ms-swift`/`trl` 的 QSA Indexer、cuDNN SDPA、grouped_mm MoE 与量化跳过策略，详见[Release-v2.8](https://github.com/shibing624/MedicalGPT/releases/tag/2.8.0)
 
 [2026/04/20] v2.7版本：支持了 **OPD(On-Policy Distillation)** 蒸馏训练，新增独立 `training/opd_training.py` 训练入口、`scripts/run_opd.sh` 启动脚本，并补充了OPD参数与使用文档，详见[Release-v2.7](https://github.com/shibing624/MedicalGPT/releases/tag/2.7.0)
 
