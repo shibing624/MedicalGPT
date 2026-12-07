@@ -7,7 +7,7 @@ scikit-learn
 tensorboard
 tqdm>=4.47.0
 transformers>=5.26.0
-trl>=0.29.0
+trl>=1.19.0
 tiktoken
 # bitsandbytes # not available on pypi
 latex2sympy2_extended

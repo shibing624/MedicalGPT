@@ -42,6 +42,7 @@ CUDA_VISIBLE_DEVICES=0,1 torchrun --nproc_per_node 2 training/opd_training.py \
     --opd_beta 0.5 \
     --temperature 0.9 \
     --tool_format default \
+    --trust_remote_code True \
     --cache_dir ./cache
 
 # Notes:

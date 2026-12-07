@@ -6,7 +6,7 @@ Standalone OPD training with TRL GKDTrainer.
 import json
 import os
 import sys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, fields
 from glob import glob
 from typing import Any, Dict, List, Literal, Optional
 
@@ -28,6 +28,12 @@ try:
     from trl.experimental.gkd import GKDConfig, GKDTrainer
 except ImportError as exc:
     raise ImportError("Standalone OPD requires trl>=0.29.0. Please upgrade TRL before running this script.") from exc
+
+if "trust_remote_code" not in {f.name for f in fields(GKDConfig)}:
+    raise ImportError(
+        "Standalone OPD reads --trust_remote_code from GKDConfig, which requires trl>=1.7.0. "
+        "Please upgrade TRL before running this script."
+    )
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -69,6 +75,14 @@ class ModelArguments:
         default="main",
         metadata={"help": "The specific model version to use."},
     )
+    teacher_model_revision: Optional[str] = field(
+        default=None,
+        metadata={"help": "The specific teacher model version to use. Defaults to model_revision."},
+    )
+    tokenizer_revision: Optional[str] = field(
+        default=None,
+        metadata={"help": "The specific tokenizer version to use. Defaults to model_revision."},
+    )
     hf_hub_token: Optional[str] = field(default=None, metadata={"help": "Auth token for Hugging Face Hub."})
     use_fast_tokenizer: bool = field(
         default=False,
@@ -88,10 +102,6 @@ class ModelArguments:
     teacher_device_map: Optional[str] = field(
         default="auto",
         metadata={"help": "Device map for teacher model loading."},
-    )
-    trust_remote_code: bool = field(
-        default=True,
-        metadata={"help": "Whether to trust remote code when loading a model from a remote checkpoint."},
     )
     rope_scaling: Optional[Literal["linear", "dynamic"]] = field(
         default=None,
@@ -328,7 +338,7 @@ def build_quantization_config(load_in_4bit: bool, load_in_8bit: bool, qlora: boo
     )
 
 
-def load_raw_datasets(data_args: DataArguments, cache_dir: Optional[str]):
+def load_raw_datasets(data_args: DataArguments, cache_dir: Optional[str], seed: int):
     if data_args.dataset_name is not None:
         raw_datasets = load_dataset(
             data_args.dataset_name,
@@ -336,10 +346,10 @@ def load_raw_datasets(data_args: DataArguments, cache_dir: Optional[str]):
             cache_dir=cache_dir,
         )
         if "validation" not in raw_datasets:
-            shuffled_train_dataset = raw_datasets["train"].shuffle(seed=42)
+            shuffled_train_dataset = raw_datasets["train"].shuffle(seed=seed)
             split = shuffled_train_dataset.train_test_split(
                 test_size=float(data_args.validation_split_percentage / 100),
-                seed=42,
+                seed=seed,
             )
             raw_datasets["train"] = split["train"]
             raw_datasets["validation"] = split["test"]
@@ -357,10 +367,10 @@ def load_raw_datasets(data_args: DataArguments, cache_dir: Optional[str]):
 
     raw_datasets = load_local_json_datasets(data_files, cache_dir=cache_dir)
     if "validation" not in raw_datasets:
-        shuffled_train_dataset = raw_datasets["train"].shuffle(seed=42)
+        shuffled_train_dataset = raw_datasets["train"].shuffle(seed=seed)
         split = shuffled_train_dataset.train_test_split(
             test_size=float(data_args.validation_split_percentage / 100),
-            seed=42,
+            seed=seed,
         )
         raw_datasets["train"] = split["train"]
         raw_datasets["validation"] = split["test"]
@@ -517,7 +527,35 @@ def prepare_dataset_split(
         desc="Preparing OPD dataset" if do_truncate else None,
     )
 
-    return processed_dataset.filter(lambda example: len(example["prompt"]) > 0, num_proc=num_proc)
+    selected = len(dataset)
+    filtered_dataset = processed_dataset.filter(lambda example: len(example["prompt"]) > 0, num_proc=num_proc)
+    logger.info(
+        f"OPD dataset filtering: selected={selected} kept={len(filtered_dataset)} "
+        f"removed={selected - len(filtered_dataset)}"
+    )
+    if len(filtered_dataset) == 0:
+        raise ValueError(
+            "No examples left after OPD preprocessing. Please check your data, --template_name or "
+            f"--max_prompt_length ({script_args.max_prompt_length})."
+        )
+    return filtered_dataset
+
+
+def assert_teacher_frozen(model) -> None:
+    trainable = [name for name, parameter in model.named_parameters() if parameter.requires_grad]
+    if trainable:
+        raise RuntimeError(
+            f"Teacher model must stay frozen, but {len(trainable)} parameters require grad, "
+            f"e.g. {trainable[:3]}."
+        )
+
+
+def assert_student_trainable(model) -> None:
+    trainable = sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
+    if trainable == 0:
+        raise ValueError(
+            "Student model has no trainable parameters. Please check --use_peft, --target_modules and --peft_path."
+        )
 
 
 def load_student_model(model_args: ModelArguments, training_args: GKDConfig, script_args: OPDScriptArguments, torch_dtype):
@@ -526,7 +564,7 @@ def load_student_model(model_args: ModelArguments, training_args: GKDConfig, scr
     device_map = None if ddp or model_args.device_map in ["None", "none", ""] else model_args.device_map
 
     config_kwargs = {
-        "trust_remote_code": model_args.trust_remote_code,
+        "trust_remote_code": training_args.trust_remote_code,
         "cache_dir": model_args.cache_dir,
         "revision": model_args.model_revision,
         "token": model_args.hf_hub_token,
@@ -551,11 +589,11 @@ def load_student_model(model_args: ModelArguments, training_args: GKDConfig, scr
     model_kwargs = {
         "config": config,
         "torch_dtype": torch_dtype,
-        "trust_remote_code": model_args.trust_remote_code,
+        "trust_remote_code": training_args.trust_remote_code,
         "quantization_config": quantization_config,
         "low_cpu_mem_usage": True,
         "device_map": resolve_model_device_map(
-            config, device_map, AutoModelForCausalLM, model_args.trust_remote_code
+            config, device_map, AutoModelForCausalLM, training_args.trust_remote_code
         ),
         "cache_dir": model_args.cache_dir,
         "revision": model_args.model_revision,
@@ -627,12 +665,13 @@ def load_teacher_model(
     torch_dtype,
 ):
     teacher_model_name_or_path = training_args.teacher_model_name_or_path or model_args.model_name_or_path
+    teacher_revision = model_args.teacher_model_revision or model_args.model_revision
     teacher_device_map = None if model_args.teacher_device_map in ["None", "none", ""] else model_args.teacher_device_map
     teacher_config = AutoConfig.from_pretrained(
         teacher_model_name_or_path,
-        trust_remote_code=model_args.trust_remote_code,
+        trust_remote_code=training_args.trust_remote_code,
         cache_dir=model_args.cache_dir,
-        revision=model_args.model_revision,
+        revision=teacher_revision,
         token=model_args.hf_hub_token,
     )
     prepare_qwen4_training(teacher_config)
@@ -644,22 +683,23 @@ def load_teacher_model(
         config=teacher_config,
     )
     teacher_device_map = resolve_model_device_map(
-        teacher_config, teacher_device_map, AutoModelForCausalLM, model_args.trust_remote_code
+        teacher_config, teacher_device_map, AutoModelForCausalLM, training_args.trust_remote_code
     )
     teacher_model = AutoModelForCausalLM.from_pretrained(
         teacher_model_name_or_path,
         torch_dtype=torch_dtype,
-        trust_remote_code=model_args.trust_remote_code,
+        trust_remote_code=training_args.trust_remote_code,
         quantization_config=teacher_quantization_config,
         low_cpu_mem_usage=True,
         device_map=teacher_device_map,
         cache_dir=model_args.cache_dir,
-        revision=model_args.model_revision,
+        revision=teacher_revision,
         token=model_args.hf_hub_token,
     )
     teacher_model.eval()
     for parameter in teacher_model.parameters():
         parameter.requires_grad = False
+    assert_teacher_frozen(teacher_model)
     return teacher_model
 
 
@@ -681,12 +721,13 @@ def main():
     torch_dtype = resolve_torch_dtype(model_args.torch_dtype)
 
     tokenizer_name_or_path = model_args.tokenizer_name_or_path or model_args.model_name_or_path
+    tokenizer_revision = model_args.tokenizer_revision or model_args.model_revision
     tokenizer = AutoTokenizer.from_pretrained(
         tokenizer_name_or_path,
         cache_dir=model_args.cache_dir,
         use_fast=model_args.use_fast_tokenizer,
-        trust_remote_code=model_args.trust_remote_code,
-        revision=model_args.model_revision,
+        trust_remote_code=training_args.trust_remote_code,
+        revision=tokenizer_revision,
         token=model_args.hf_hub_token,
         padding_side="left",
     )
@@ -700,7 +741,7 @@ def main():
     if tokenizer.pad_token_id is None:
         tokenizer.pad_token = tokenizer.unk_token if tokenizer.unk_token_id is not None else tokenizer.eos_token
 
-    raw_datasets = load_raw_datasets(data_args, model_args.cache_dir)
+    raw_datasets = load_raw_datasets(data_args, model_args.cache_dir, training_args.seed)
     logger.info(f"Raw datasets: {raw_datasets}")
 
     train_dataset = None
@@ -709,7 +750,7 @@ def main():
     max_eval_samples = 0
 
     if training_args.do_train:
-        train_dataset = raw_datasets["train"].shuffle(seed=42)
+        train_dataset = raw_datasets["train"].shuffle(seed=training_args.seed)
         if data_args.max_train_samples is not None and data_args.max_train_samples > 0:
             train_dataset = train_dataset.select(range(min(len(train_dataset), data_args.max_train_samples)))
         max_train_samples = len(train_dataset)
@@ -748,6 +789,7 @@ def main():
     training_args.remove_unused_columns = False
 
     student_model = load_student_model(model_args, training_args, script_args, torch_dtype)
+    assert_student_trainable(student_model)
     teacher_model = load_teacher_model(model_args, training_args, script_args, torch_dtype)
 
     trainer = GKDTrainer(

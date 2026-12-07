@@ -21,6 +21,7 @@ from transformers import (
     AutoTokenizer,
     HfArgumentParser,
     BitsAndBytesConfig,
+    set_seed,
 )
 from transformers.integrations import is_deepspeed_zero3_enabled
 from trl import DPOTrainer, DPOConfig
@@ -83,6 +84,11 @@ class ScriptArguments:
         default=True,
         metadata={"help": "Whether to trust remote code when loading a model from a remote checkpoint."},
     )
+    model_revision: Optional[str] = field(
+        default="main",
+        metadata={"help": "The specific model version to use (branch, tag or commit sha)."},
+    )
+    seed: Optional[int] = field(default=42, metadata={"help": "Random seed for reproducibility."})
     # Dataset arguments
     dataset_name: Optional[str] = field(
         default=None, metadata={"help": "The name of the dataset to use (via the datasets library)."}
@@ -218,12 +224,14 @@ def main():
     parser = HfArgumentParser(ScriptArguments)
     args = parser.parse_args_into_dataclasses(return_remaining_strings=True)[0]
     logger.info(f"Parse args: {args}")
+    set_seed(args.seed)
 
     # Load tokenizer
     tokenizer_kwargs = {
         "cache_dir": args.cache_dir,
         "use_fast": args.use_fast_tokenizer,
         "trust_remote_code": args.trust_remote_code,
+        "revision": args.model_revision,
     }
     tokenizer_name_or_path = args.tokenizer_name_or_path
     if not tokenizer_name_or_path:
@@ -440,7 +448,7 @@ def main():
             max_train_samples = min(len(train_dataset), args.max_train_samples)
             train_dataset = train_dataset.select(range(max_train_samples))
         logger.debug(f"Example train_dataset[0]: {train_dataset[0]}")
-        tokenized_dataset = train_dataset.shuffle().map(
+        tokenized_dataset = train_dataset.shuffle(seed=args.seed).map(
             return_prompt_and_responses,
             batched=True,
             num_proc=args.preprocessing_num_workers,
@@ -448,10 +456,20 @@ def main():
             load_from_cache_file=not args.overwrite_cache,
             desc="Running tokenizer on dataset",
         )
+        selected_train_samples = len(tokenized_dataset)
         train_dataset = tokenized_dataset.filter(
             lambda x: 0 < len(x['prompt'] + x['chosen']) <= full_max_length
                       and 0 < len(x['prompt'] + x['rejected']) <= full_max_length
         )
+        logger.info(
+            f"Train dataset filtering: selected={selected_train_samples} "
+            f"kept={len(train_dataset)} removed={selected_train_samples - len(train_dataset)}"
+        )
+        if len(train_dataset) == 0:
+            raise ValueError(
+                "No training examples left after filtering by max_source_length + max_target_length "
+                f"({full_max_length}). Please check your data or increase the length limits."
+            )
         logger.debug(f"Num train_samples: {len(train_dataset)}")
         logger.debug("First train example:")
         first_example = train_dataset[0]
@@ -478,10 +496,20 @@ def main():
             load_from_cache_file=not args.overwrite_cache,
             desc="Running tokenizer on dataset",
         )
+        selected_eval_samples = len(eval_dataset)
         eval_dataset = eval_dataset.filter(
             lambda x: 0 < len(x['prompt'] + x['chosen']) <= full_max_length
                       and 0 < len(x['prompt'] + x['rejected']) <= full_max_length
         )
+        logger.info(
+            f"Eval dataset filtering: selected={selected_eval_samples} "
+            f"kept={len(eval_dataset)} removed={selected_eval_samples - len(eval_dataset)}"
+        )
+        if len(eval_dataset) == 0:
+            raise ValueError(
+                "No evaluation examples left after filtering by max_source_length + max_target_length "
+                f"({full_max_length}). Please check your data or increase the length limits."
+            )
         logger.debug(f"Num eval_samples: {len(eval_dataset)}")
         logger.debug("First eval example:")
         first_example = eval_dataset[0]
@@ -508,7 +536,8 @@ def main():
         args.model_name_or_path,
         trust_remote_code=args.trust_remote_code,
         dtype=torch_dtype,
-        cache_dir=args.cache_dir
+        cache_dir=args.cache_dir,
+        revision=args.model_revision,
     )
     prepare_qwen4_training(config)
     if args.load_in_4bit or args.load_in_8bit:
@@ -522,6 +551,8 @@ def main():
         "low_cpu_mem_usage": (not is_deepspeed_zero3_enabled()),
         "device_map": resolved_device_map,
         "trust_remote_code": args.trust_remote_code,
+        "cache_dir": args.cache_dir,
+        "revision": args.model_revision,
         "quantization_config": BitsAndBytesConfig(
             load_in_4bit=args.load_in_4bit,
             load_in_8bit=args.load_in_8bit,
@@ -591,6 +622,7 @@ def main():
         fp16=args.fp16,
         remove_unused_columns=args.remove_unused_columns,
         run_name=f"dpo_v1",
+        seed=args.seed,
     )
 
     # Initialize DPO trainer
