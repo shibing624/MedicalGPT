@@ -33,6 +33,8 @@ and standalone OPD(On-Policy Distillation).
 - ORPO方法来自论文[ORPO: Monolithic Preference Optimization without Reference Model](https://arxiv.org/abs/2403.07691)
 
 ## 🔥 News
+[2026/12/07] v2.8版本：支持了 **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** 模型全流程训练（PT/SFT/DPO/ORPO/GRPO/OPD）、LoRA 合并与推理部署；新增 `qwen4`、`qwen4_nothink` 对话模板与 `qwen4` XML 工具调用格式；针对单卡 96GB GPU 自动将 ~38GB PLE `ngram_embedding` offload 至 CPU 并对齐 `ms-swift`/`trl` 的 QSA Indexer、cuDNN SDPA、grouped_mm MoE 与量化跳过策略
+
 [2026/04/20] v2.7版本：支持了 **OPD(On-Policy Distillation)** 蒸馏训练，新增独立 `training/opd_training.py` 训练入口、`scripts/run_opd.sh` 启动脚本，并补充了OPD参数与使用文档，详见[Release-v2.7](https://github.com/shibing624/MedicalGPT/releases/tag/2.7.0)
 
 [2026/04/09] v2.6版本：支持了 **[Agent工具调用/Function Call]** 模型微调训练，新增了支持不同模型的工具数据格式转换和解析代码。并在 `data` 目录下补充了 `toolcall` 数据样例。详见[Release-v2.6](https://github.com/shibing624/MedicalGPT/releases/tag/2.6.0)
@@ -134,6 +136,31 @@ CUDA_VISIBLE_DEVICES=0 python demo/gradio_demo.py --base_model path_to_llama_hf_
 git clone https://github.com/shibing624/MedicalGPT
 cd MedicalGPT
 pip install -r requirements.txt --upgrade
+```
+
+#### Qwen4-35B-A3B 依赖与训练说明
+- **依赖版本**：需 `transformers>=5.26.0` 与 `tiktoken`（已在 `requirements.txt` 中声明）；如需结构化输出约束可额外安装 `xgrammar`。
+- **单卡 96GB 显存优化**：在单卡显存 `< 115 GiB`（如 96GB H20）且 `device_map="auto"` 时，会自动将 layer 1 约 38GB 的 PLE `ngram_embedding` 表 pin 到 CPU 并冻结，其余 decoder 层与 `lm_head` 留在 GPU；多卡或 `>=115 GiB` 显卡可通过 `NGRAM_EMBEDDING_CPU_OFFLOAD=0` 关闭。
+- **自动兼容与加速**：默认设置 `USE_HUB_KERNELS=0`；`head_dim=256` 自动禁用 `cudnn_sdp`；`Qwen4MoeTextQSAIndexer` 在 `torch.no_grad()` 下执行且自动从 LoRA 目标模块中排除；4bit/8bit 量化自动跳过路由器/门控与 `index_qk_proj`；PyTorch 支持 `torch._grouped_mm` 时自动启用 `grouped_mm` MoE 核。
+- **模板与工具格式**：对话模板支持 `--template_name qwen4`（开启思考）与 `--template_name qwen4_nothink`（关闭思考），Agent 工具调用使用 `--tool_format qwen4`（`<tool_call><function=...>` XML 格式）。
+- **LoRA 合并与注意事项**：`tools/merge_peft_adapter.py` 会自动以 `AutoModelForImageTextToText` 加载条件生成架构并重映射 LoRA key，同时保留 `tiktoken.model` 与 `tokenizer-compat/`；当前 `transformers 5.26.0` 暂未包含 `Qwen4MoeForSequenceClassification`，暂不支持将 Qwen4 作为 `reward_modeling.py` 的序列分类基座。
+
+```shell
+# Qwen4-35B-A3B LoRA SFT 示例
+CUDA_VISIBLE_DEVICES=0 python training/supervised_finetuning.py \
+    --model_name_or_path Qwen/Qwen4-35B-A3B \
+    --train_file_dir ./data/sft \
+    --template_name qwen4_nothink \
+    --do_train --bf16 --use_peft True \
+    --target_modules all --gradient_checkpointing True \
+    --output_dir outputs-qwen4-sft
+
+# 合并 LoRA 并推理
+python tools/merge_peft_adapter.py \
+    --base_model Qwen/Qwen4-35B-A3B \
+    --lora_model outputs-qwen4-sft \
+    --output_dir outputs-qwen4-merged
+python demo/inference.py --base_model outputs-qwen4-merged --interactive
 ```
 
 #### Hardware Requirement (显存/VRAM)
@@ -302,7 +329,7 @@ bash scripts/run_dpo.sh
 ```
 
 关键参数说明：
-- `--tool_format default`：指定工具调用的文本格式（可选 `default, glm4, llama3, mistral, qwen`）
+- `--tool_format default`：指定工具调用的文本格式（可选 `default, glm4, llama3, mistral, qwen, qwen3, qwen3.5, qwen4`）
 - 无需单独的 agent 训练脚本，普通数据和 tool call 数据自动混合训练
 
 #### Supported Models

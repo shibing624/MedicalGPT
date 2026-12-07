@@ -38,6 +38,15 @@ Training MedicalGPT model：
 - Stage 4: RL (Reinforcement Learning) is based on human feedback reinforcement learning (RLHF), using the reward model to train the SFT model, and the generation model uses rewards or penalties to update its strategy in order to generate higher quality, more in line with human preferences text
 - Stage 5: Agent Finetuning, support Agent function call formatting with `--tool_format` argument during SFT stage. We support various models like Qwen, Mistral, LLaMA3, GLM4 and more.
 
+## 🔥 News
+[2026/12/07] v2.8: Added **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B)** support across PT/SFT/DPO/ORPO/GRPO/OPD training, LoRA merging and inference; added `qwen4` / `qwen4_nothink` templates and `qwen4` XML tool format; added automatic CPU offload for the ~38GB PLE `ngram_embedding` on single 96GB GPUs and aligned QSA Indexer, cuDNN SDPA, grouped_mm MoE and quantization skip rules with `ms-swift`/`trl`.
+
+[2026/04/20] v2.7: Added standalone **OPD (On-Policy Distillation)** via `training/opd_training.py` and `scripts/run_opd.sh`.
+
+[2026/04/09] v2.6: Added **Agent / Function Call** finetuning support across SFT and DPO.
+
+[2026/04/07] v2.5: Added **[Qwen3.5](https://huggingface.co/collections/Qwen/qwen35)** series support (PT/SFT/DPO/ORPO/GRPO) and DeepSpeed ZeRO-3 MoE training.
+
 ## ▶️ Demo
 
 - Hugging Face Demo: doing
@@ -239,6 +248,31 @@ From time to time, the `requirements.txt` changes. To update, use this command:
 git clone https://github.com/shibing624/MedicalGPT
 cd MedicalGPT
 pip install -r requirements.txt --upgrade
+```
+
+#### Qwen4-35B-A3B Dependencies & Notes
+- **Dependencies**: Requires `transformers>=5.26.0` and `tiktoken` (already in `requirements.txt`; optionally install `xgrammar` for structured decoding).
+- **Single-GPU (96GB) PLE Offload**: With `device_map="auto"` on a single GPU `< 115 GiB` (e.g. 96GB H20), the ~38GB PLE `ngram_embedding` table in layer 1 is automatically pinned to CPU and frozen while keeping all decoder layers and `lm_head` on GPU. Set `NGRAM_EMBEDDING_CPU_OFFLOAD=0` to disable on multi-GPU or `>=115 GiB` GPUs.
+- **Compatibility & Speedups**: Defaults `USE_HUB_KERNELS=0`; disables `cudnn_sdp` for `head_dim=256`; wraps `Qwen4MoeTextQSAIndexer` in `torch.no_grad()` and excludes it from LoRA target modules; skips router/gate and `index_qk_proj` modules in 4-bit/8-bit quantization; automatically enables `grouped_mm` MoE experts when `torch._grouped_mm` is available.
+- **Templates & Tool Format**: Use `--template_name qwen4` (thinking enabled) or `--template_name qwen4_nothink` (thinking disabled), and `--tool_format qwen4` for `<tool_call><function=...>` XML tool calling.
+- **LoRA Merging & Limitations**: `tools/merge_peft_adapter.py` automatically loads via `AutoModelForImageTextToText` when needed, remaps LoRA keys, and preserves `tiktoken.model` and `tokenizer-compat/`. `Qwen4MoeForSequenceClassification` is not yet available in `transformers 5.26.0`, so `reward_modeling.py` does not support Qwen4 as a sequence-classification backbone.
+
+```shell
+# Qwen4-35B-A3B LoRA SFT example
+CUDA_VISIBLE_DEVICES=0 python training/supervised_finetuning.py \
+    --model_name_or_path Qwen/Qwen4-35B-A3B \
+    --train_file_dir ./data/sft \
+    --template_name qwen4_nothink \
+    --do_train --bf16 --use_peft True \
+    --target_modules all --gradient_checkpointing True \
+    --output_dir outputs-qwen4-sft
+
+# Merge LoRA and run inference
+python tools/merge_peft_adapter.py \
+    --base_model Qwen/Qwen4-35B-A3B \
+    --lora_model outputs-qwen4-sft \
+    --output_dir outputs-qwen4-merged
+python demo/inference.py --base_model outputs-qwen4-merged --interactive
 ```
 
 ### Hardware Requirement (VRAM)
