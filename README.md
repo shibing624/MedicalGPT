@@ -482,4 +482,5 @@ Thanks for their great work!
 
 #### 关联项目推荐
 - [shibing624/agentica](https://github.com/shibing624/agentica)：基于 LLM 构建 Agent 框架，支持多种 Agent 类型，包括 RAG、在线搜索、Code interpreter、Vibe Coding、Claude Code、Copilot Agent 等
+- [PubMed Biomedical Literature MCP Server](https://mcpstamp.com/free-servers/pubmed-biomedical-literature-mcp/) 免密钥查询 PubMed 生物医学文献摘要、引文与 MeSH 主题词的免费 MCP 服务
 
