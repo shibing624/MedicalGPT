@@ -32,7 +32,17 @@ except ImportError as exc:
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from training.template import Conversation, get_conv_template
-from training.tool_utils import FunctionCall, get_tool_utils, load_local_json_datasets, resolve_model_device_map, to_peft_device_map
+from training.tool_utils import (
+    FunctionCall,
+    get_tool_utils,
+    load_local_json_datasets,
+    resolve_model_device_map,
+    to_peft_device_map,
+    prepare_qwen4_training,
+    freeze_cpu_ngram_embeddings,
+    get_qwen4_bnb_skip_modules,
+    should_use_grouped_mm_experts,
+)
 
 os.environ["TOKENIZERS_PARALLELISM"] = "FALSE"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
@@ -283,30 +293,38 @@ def find_all_linear_names(peft_model, int4: bool = False, int8: bool = False):
         if isinstance(module, cls):
             if "lm_head" in name or "output_layer" in name:
                 continue
+            if ".indexer." in name or name.endswith("index_qk_proj"):
+                continue
             names = name.split(".")
             lora_module_names.add(names[0] if len(names) == 1 else names[-1])
     return sorted(lora_module_names)
 
 
-def build_quantization_config(load_in_4bit: bool, load_in_8bit: bool, qlora: bool, torch_dtype):
+def build_quantization_config(load_in_4bit: bool, load_in_8bit: bool, qlora: bool, torch_dtype, config=None):
     if load_in_4bit and load_in_8bit:
         raise ValueError("load_in_4bit and load_in_8bit cannot be set at the same time.")
     if not load_in_4bit and not load_in_8bit:
         return None
     if is_deepspeed_zero3_enabled():
         raise ValueError("DeepSpeed ZeRO-3 is incompatible with quantization.")
+    skip_modules = get_qwen4_bnb_skip_modules(config) if config is not None else None
+    cpu_offload = getattr(config, "model_type", None) == "qwen4_moe"
     if load_in_8bit:
-        return BitsAndBytesConfig(load_in_8bit=True)
+        return BitsAndBytesConfig(load_in_8bit=True, llm_int8_skip_modules=skip_modules)
     if qlora:
         return BitsAndBytesConfig(
             load_in_4bit=True,
             bnb_4bit_compute_dtype=torch_dtype,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
+            llm_int8_enable_fp32_cpu_offload=cpu_offload,
+            llm_int8_skip_modules=skip_modules,
         )
     return BitsAndBytesConfig(
         load_in_4bit=True,
         bnb_4bit_compute_dtype=torch_dtype,
+        llm_int8_enable_fp32_cpu_offload=cpu_offload,
+        llm_int8_skip_modules=skip_modules,
     )
 
 
@@ -514,6 +532,7 @@ def load_student_model(model_args: ModelArguments, training_args: GKDConfig, scr
         "token": model_args.hf_hub_token,
     }
     config = AutoConfig.from_pretrained(model_args.model_name_or_path, **config_kwargs)
+    prepare_qwen4_training(config)
     if model_args.rope_scaling is not None:
         current_max_length = config.max_position_embeddings
         if script_args.max_prompt_length > current_max_length:
@@ -526,6 +545,7 @@ def load_student_model(model_args: ModelArguments, training_args: GKDConfig, scr
         model_args.load_in_8bit,
         script_args.qlora,
         torch_dtype,
+        config=config,
     )
 
     model_kwargs = {
@@ -546,7 +566,10 @@ def load_student_model(model_args: ModelArguments, training_args: GKDConfig, scr
             logger.warning("qwen4_moe does not support FlashAttention-2 yet; using default attention.")
         else:
             model_kwargs["use_flash_attention_2"] = True
+    if should_use_grouped_mm_experts(config):
+        model_kwargs["experts_implementation"] = "grouped_mm"
     model = AutoModelForCausalLM.from_pretrained(model_args.model_name_or_path, **model_kwargs)
+    freeze_cpu_ngram_embeddings(model)
     if getattr(config, "model_type", None) == "qwen4_moe" and is_deepspeed_zero3_enabled():
         from deepspeed.utils import set_z3_leaf_modules
         from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextSparseMoeBlock
@@ -605,18 +628,20 @@ def load_teacher_model(
 ):
     teacher_model_name_or_path = training_args.teacher_model_name_or_path or model_args.model_name_or_path
     teacher_device_map = None if model_args.teacher_device_map in ["None", "none", ""] else model_args.teacher_device_map
-    teacher_quantization_config = build_quantization_config(
-        script_args.teacher_load_in_4bit,
-        script_args.teacher_load_in_8bit,
-        False,
-        torch_dtype,
-    )
     teacher_config = AutoConfig.from_pretrained(
         teacher_model_name_or_path,
         trust_remote_code=model_args.trust_remote_code,
         cache_dir=model_args.cache_dir,
         revision=model_args.model_revision,
         token=model_args.hf_hub_token,
+    )
+    prepare_qwen4_training(teacher_config)
+    teacher_quantization_config = build_quantization_config(
+        script_args.teacher_load_in_4bit,
+        script_args.teacher_load_in_8bit,
+        False,
+        torch_dtype,
+        config=teacher_config,
     )
     teacher_device_map = resolve_model_device_map(
         teacher_config, teacher_device_map, AutoModelForCausalLM, model_args.trust_remote_code

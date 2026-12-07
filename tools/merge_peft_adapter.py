@@ -56,7 +56,7 @@ def _overwrite_tokenizer_files_from_base(base_dir: str, output_dir: str):
         'processor_config.json',
     ]
     # 也复制 tokenizer.model 等二进制文件和自定义 tokenizer/processor Python 文件
-    for pattern in ['tokenizer.model', 'tokenizer.model.*', '*.py']:
+    for pattern in ['tokenizer.model', 'tokenizer.model.*', 'tiktoken.model', '*.tiktoken', '*.py']:
         for f in glob.glob(os.path.join(base_dir, pattern)):
             files_to_copy.append(os.path.basename(f))
 

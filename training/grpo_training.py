@@ -25,7 +25,12 @@ os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
 os.environ.setdefault("USE_HUB_KERNELS", "0")
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from training.tool_utils import resolve_model_device_map
+from training.tool_utils import (
+    resolve_model_device_map,
+    prepare_qwen4_training,
+    freeze_cpu_ngram_embeddings,
+    should_use_grouped_mm_experts,
+)
 
 
 @dataclass
@@ -163,6 +168,8 @@ def find_all_linear_names(peft_model, int4=False, int8=False):
             if 'lm_head' in name:
                 continue
             if 'output_layer' in name:
+                continue
+            if '.indexer.' in name or name.endswith('index_qk_proj'):
                 continue
             names = name.split('.')
             lora_module_names.add(names[0] if len(names) == 1 else names[-1])
@@ -321,6 +328,8 @@ def grpo_train(
         config = None
 
     model_type = getattr(config, "model_type", None) if config else None
+    if config is not None:
+        prepare_qwen4_training(config)
     if model_type == "qwen4_moe":
         if model_kwargs.get("attn_implementation") == "flash_attention_2":
             logger.warning("qwen4_moe does not support FlashAttention-2 yet; falling back to sdpa.")
@@ -329,11 +338,14 @@ def grpo_train(
             model_kwargs["device_map"] = resolve_model_device_map(
                 config, "auto", AutoModelForCausalLM, model_args.trust_remote_code
             )
+        if should_use_grouped_mm_experts(config):
+            model_kwargs["experts_implementation"] = "grouped_mm"
 
     model = AutoModelForCausalLM.from_pretrained(
         model_args.model_name_or_path,
         **model_kwargs,
     )
+    freeze_cpu_ngram_embeddings(model)
 
     # Patch MoE modules for DeepSpeed ZeRO-3
     model_type = model_type or getattr(model.config, "model_type", None)

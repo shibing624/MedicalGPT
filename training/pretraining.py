@@ -45,7 +45,14 @@ from transformers.utils.versions import require_version
 from transformers.integrations import is_deepspeed_zero3_enabled
 
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from training.tool_utils import resolve_model_device_map, to_peft_device_map
+from training.tool_utils import (
+    resolve_model_device_map,
+    to_peft_device_map,
+    prepare_qwen4_training,
+    freeze_cpu_ngram_embeddings,
+    get_qwen4_bnb_skip_modules,
+    should_use_grouped_mm_experts,
+)
 
 os.environ.setdefault("USE_HUB_KERNELS", "0")
 
@@ -350,6 +357,8 @@ def find_all_linear_names(peft_model, int4=False, int8=False):
                 continue
             if 'output_layer' in name:
                 continue
+            if '.indexer.' in name or name.endswith('index_qk_proj'):
+                continue
             names = name.split('.')
             lora_module_names.add(names[0] if len(names) == 1 else names[-1])
     return sorted(lora_module_names)
@@ -644,6 +653,7 @@ def main():
             "token": model_args.hf_hub_token,
         }
         config = AutoConfig.from_pretrained(model_args.model_name_or_path, **config_kwargs)
+        prepare_qwen4_training(config)
         load_in_4bit = model_args.load_in_4bit
         load_in_8bit = model_args.load_in_8bit
         if load_in_4bit and load_in_8bit:
@@ -653,7 +663,10 @@ def main():
             if is_deepspeed_zero3_enabled():
                 raise ValueError("DeepSpeed ZeRO-3 is incompatible with quantization.")
             if load_in_8bit:
-                config_kwargs['quantization_config'] = BitsAndBytesConfig(load_in_8bit=True)
+                config_kwargs['quantization_config'] = BitsAndBytesConfig(
+                    load_in_8bit=True,
+                    llm_int8_skip_modules=get_qwen4_bnb_skip_modules(config),
+                )
             elif load_in_4bit:
                 if script_args.qlora:
                     config_kwargs['quantization_config'] = BitsAndBytesConfig(
@@ -662,17 +675,21 @@ def main():
                         bnb_4bit_quant_type="nf4",
                         bnb_4bit_compute_dtype=torch_dtype,
                         llm_int8_enable_fp32_cpu_offload=(getattr(config, "model_type", None) == "qwen4_moe"),
+                        llm_int8_skip_modules=get_qwen4_bnb_skip_modules(config),
                     )
                 else:
                     config_kwargs['quantization_config'] = BitsAndBytesConfig(
                         load_in_4bit=True,
                         bnb_4bit_compute_dtype=torch_dtype,
                         llm_int8_enable_fp32_cpu_offload=(getattr(config, "model_type", None) == "qwen4_moe"),
+                        llm_int8_skip_modules=get_qwen4_bnb_skip_modules(config),
                     )
 
         resolved_device_map = resolve_model_device_map(
             config, model_args.device_map, AutoModelForCausalLM, model_args.trust_remote_code
         )
+        if should_use_grouped_mm_experts(config):
+            config_kwargs["experts_implementation"] = "grouped_mm"
         model = AutoModelForCausalLM.from_pretrained(
             model_args.model_name_or_path,
             config=config,
@@ -681,6 +698,7 @@ def main():
             device_map=resolved_device_map,
             **config_kwargs,
         )
+        freeze_cpu_ngram_embeddings(model)
 
         # Patch Mixtral MoE module for DeepSpeed ZeRO-3
         if getattr(config, "model_type", None) == "mixtral" and is_deepspeed_zero3_enabled():

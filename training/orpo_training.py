@@ -26,7 +26,15 @@ from transformers.integrations import is_deepspeed_zero3_enabled
 from trl import DPOConfig, DPOTrainer
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from training.template import get_conv_template
-from training.tool_utils import get_tool_utils, FunctionCall, resolve_model_device_map
+from training.tool_utils import (
+    get_tool_utils,
+    FunctionCall,
+    resolve_model_device_map,
+    prepare_qwen4_training,
+    freeze_cpu_ngram_embeddings,
+    get_qwen4_bnb_skip_modules,
+    should_use_grouped_mm_experts,
+)
 
 os.environ["TOKENIZERS_PARALLELISM"] = "FALSE"
 os.environ["KMP_DUPLICATE_LIB_OK"] = "TRUE"
@@ -201,6 +209,8 @@ def find_all_linear_names(peft_model, int4=False, int8=False):
             if 'lm_head' in name:
                 continue
             if 'output_layer' in name:
+                continue
+            if '.indexer.' in name or name.endswith('index_qk_proj'):
                 continue
             names = name.split('.')
             lora_module_names.add(names[0] if len(names) == 1 else names[-1])
@@ -507,27 +517,32 @@ def main():
         dtype=torch_dtype,
         cache_dir=args.cache_dir
     )
+    prepare_qwen4_training(config)
     if args.load_in_4bit or args.load_in_8bit:
         logger.info(f"Quantizing model, load_in_4bit: {args.load_in_4bit}, load_in_8bit: {args.load_in_8bit}")
     resolved_device_map = resolve_model_device_map(
         config, args.device_map, AutoModelForCausalLM, args.trust_remote_code
     )
-    model = AutoModelForCausalLM.from_pretrained(
-        args.model_name_or_path,
-        config=config,
-        torch_dtype=torch_dtype,
-        low_cpu_mem_usage=(not is_deepspeed_zero3_enabled()),
-        device_map=resolved_device_map,
-        trust_remote_code=args.trust_remote_code,
-        quantization_config=BitsAndBytesConfig(
+    model_kwargs = {
+        "config": config,
+        "torch_dtype": torch_dtype,
+        "low_cpu_mem_usage": (not is_deepspeed_zero3_enabled()),
+        "device_map": resolved_device_map,
+        "trust_remote_code": args.trust_remote_code,
+        "quantization_config": BitsAndBytesConfig(
             load_in_4bit=args.load_in_4bit,
             load_in_8bit=args.load_in_8bit,
             bnb_4bit_use_double_quant=True,
             bnb_4bit_quant_type="nf4",
             bnb_4bit_compute_dtype=torch_dtype,
             llm_int8_enable_fp32_cpu_offload=(getattr(config, "model_type", None) == "qwen4_moe"),
+            llm_int8_skip_modules=get_qwen4_bnb_skip_modules(config),
         ) if args.qlora else None,
-    )
+    }
+    if should_use_grouped_mm_experts(config):
+        model_kwargs["experts_implementation"] = "grouped_mm"
+    model = AutoModelForCausalLM.from_pretrained(args.model_name_or_path, **model_kwargs)
+    freeze_cpu_ngram_embeddings(model)
 
     # Patch MoE modules for DeepSpeed ZeRO-3
     if getattr(config, "model_type", None) == "mixtral" and is_deepspeed_zero3_enabled():

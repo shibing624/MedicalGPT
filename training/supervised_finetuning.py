@@ -48,7 +48,17 @@ from transformers.utils.versions import require_version
 
 from transformers.integrations import is_deepspeed_zero3_enabled
 sys.path.append(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-from training.tool_utils import get_tool_utils, FunctionCall, load_local_json_datasets, resolve_model_device_map, to_peft_device_map
+from training.tool_utils import (
+    get_tool_utils,
+    FunctionCall,
+    load_local_json_datasets,
+    resolve_model_device_map,
+    to_peft_device_map,
+    prepare_qwen4_training,
+    freeze_cpu_ngram_embeddings,
+    get_qwen4_bnb_skip_modules,
+    should_use_grouped_mm_experts,
+)
 from training.template import get_conv_template
 
 os.environ.setdefault("USE_HUB_KERNELS", "0")
@@ -288,6 +298,8 @@ def find_all_linear_names(peft_model, int4=False, int8=False):
             if 'lm_head' in name:
                 continue
             if 'output_layer' in name:
+                continue
+            if '.indexer.' in name or name.endswith('index_qk_proj'):
                 continue
             names = name.split('.')
             lora_module_names.add(names[0] if len(names) == 1 else names[-1])
@@ -541,7 +553,15 @@ def main():
                                 target_chunk = "</think>" + target_chunk
                         convs.append(prompt_chunk)
                         convs.append(target_chunk)
-                        accumulated.append({"role": "assistant", "content": br})
+                        if br.startswith("<think>") and "</think>" in br:
+                            think_part, _, rest_part = br[len("<think>"):].partition("</think>")
+                            accumulated.append({
+                                "role": "assistant",
+                                "reasoning_content": think_part,
+                                "content": rest_part.lstrip("\n"),
+                            })
+                        else:
+                            accumulated.append({"role": "assistant", "content": br})
                         prev_text = tokenizer.apply_chat_template(
                             accumulated, tokenize=False, add_generation_prompt=False
                         )
@@ -678,6 +698,7 @@ def main():
             "token": model_args.hf_hub_token,
         }
         config = AutoConfig.from_pretrained(model_args.model_name_or_path, **config_kwargs)
+        prepare_qwen4_training(config)
 
         # Set RoPE scaling
         if model_args.rope_scaling is not None:
@@ -733,7 +754,10 @@ def main():
             if is_deepspeed_zero3_enabled():
                 raise ValueError("DeepSpeed ZeRO-3 is incompatible with quantization.")
             if load_in_8bit:
-                quantization_config = BitsAndBytesConfig(load_in_8bit=True)
+                quantization_config = BitsAndBytesConfig(
+                    load_in_8bit=True,
+                    llm_int8_skip_modules=get_qwen4_bnb_skip_modules(config),
+                )
             elif load_in_4bit:
                 if script_args.qlora:
                     quantization_config = BitsAndBytesConfig(
@@ -742,12 +766,14 @@ def main():
                         bnb_4bit_use_double_quant=True,
                         bnb_4bit_quant_type="nf4",
                         llm_int8_enable_fp32_cpu_offload=(getattr(config, "model_type", None) == "qwen4_moe"),
+                        llm_int8_skip_modules=get_qwen4_bnb_skip_modules(config),
                     )
                 else:
                     quantization_config = BitsAndBytesConfig(
                         load_in_4bit=True,
                         bnb_4bit_compute_dtype=torch_dtype,
                         llm_int8_enable_fp32_cpu_offload=(getattr(config, "model_type", None) == "qwen4_moe"),
+                        llm_int8_skip_modules=get_qwen4_bnb_skip_modules(config),
                     )
 
         resolved_device_map = resolve_model_device_map(
@@ -761,6 +787,8 @@ def main():
             "low_cpu_mem_usage": True,  # 减少CPU内存使用
             "device_map": resolved_device_map,
         }
+        if should_use_grouped_mm_experts(config):
+            model_kwargs["experts_implementation"] = "grouped_mm"
 
         # 设置device_map
         num_gpus = torch.cuda.device_count()
@@ -787,6 +815,7 @@ def main():
             model_args.model_name_or_path,
             **model_kwargs
         )
+        freeze_cpu_ngram_embeddings(model)
 
         logger.info("✅ 模型加载完成")
 

@@ -5,6 +5,7 @@
 """
 
 import json
+import os
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -382,6 +383,59 @@ class Qwen4ToolUtils(ToolUtils):
 TOOLS["qwen4"] = Qwen4ToolUtils()
 
 
+def _parse_ngram_cpu_offload() -> bool:
+    val = os.environ.get("NGRAM_EMBEDDING_CPU_OFFLOAD", "1").strip().lower()
+    return val not in ("0", "false", "no", "off")
+
+
+def prepare_qwen4_training(config) -> None:
+    """Apply Qwen4/Qwen3.5 training workarounds from ms-swift best practices:
+    1. Disable cuDNN SDPA when head_dim == 256 (cuDNN backward produces NaN query grads on short seqs).
+    2. Run Qwen4MoeTextQSAIndexer.forward under torch.no_grad() (returns discrete top-k indices only).
+    """
+    import torch
+
+    text_config = config.get_text_config() if hasattr(config, "get_text_config") else config
+    if getattr(text_config, "head_dim", None) == 256:
+        if torch.cuda.is_available() and hasattr(torch.backends.cuda, "cudnn_sdp_enabled") and torch.backends.cuda.cudnn_sdp_enabled():
+            torch.backends.cuda.enable_cudnn_sdp(False)
+
+    if getattr(config, "model_type", None) == "qwen4_moe":
+        try:
+            from transformers.models.qwen4_moe.modeling_qwen4_moe import Qwen4MoeTextQSAIndexer
+            if not getattr(Qwen4MoeTextQSAIndexer.forward, "_medicalgpt_no_grad_patched", False):
+                patched = torch.no_grad()(Qwen4MoeTextQSAIndexer.forward)
+                patched._medicalgpt_no_grad_patched = True
+                Qwen4MoeTextQSAIndexer.forward = patched
+        except (ImportError, AttributeError):
+            pass
+
+
+def freeze_cpu_ngram_embeddings(model) -> None:
+    """Freeze CPU-resident PLE n-gram embedding tables so optimizers/FSDP do not attempt to update them."""
+    for name, module in model.named_modules():
+        if name.endswith("ple.ple_embedding.ngram_embedding") and hasattr(module, "weight"):
+            if module.weight.device.type == "cpu" and module.weight.requires_grad:
+                module.weight.requires_grad_(False)
+
+
+def get_qwen4_bnb_skip_modules(config):
+    """Modules to keep out of 4-bit/8-bit quantization for Qwen4-MoE (QSA indexer, router gates, GatedDeltaNet scalars)."""
+    if getattr(config, "model_type", None) == "qwen4_moe":
+        return ["index_qk_proj", "in_proj_a", "in_proj_b", "shared_expert_gate", "lm_head"]
+    return None
+
+
+def should_use_grouped_mm_experts(config) -> bool:
+    """Use grouped_mm MoE kernel when running Qwen4-MoE on PyTorch builds providing torch._grouped_mm."""
+    import torch
+    return (
+        getattr(config, "model_type", None) == "qwen4_moe"
+        and torch.cuda.is_available()
+        and hasattr(torch, "_grouped_mm")
+    )
+
+
 def resolve_model_device_map(config, device_map, model_cls=None, trust_remote_code=True):
     """Build a single-GPU-safe device_map for Qwen4-MoE models with large PLE n-gram tables.
 
@@ -390,7 +444,7 @@ def resolve_model_device_map(config, device_map, model_cls=None, trust_remote_co
     places layer 1 on GPU 0 and offloads upper layers + lm_head to CPU. Pinning only
     `ngram_embedding` to CPU keeps all decoder layers and `lm_head` on GPU 0.
     """
-    if device_map != "auto" or getattr(config, "model_type", None) != "qwen4_moe":
+    if device_map != "auto" or getattr(config, "model_type", None) != "qwen4_moe" or not _parse_ngram_cpu_offload():
         return device_map
     import torch
     if not torch.cuda.is_available() or torch.cuda.device_count() != 1:
@@ -405,41 +459,34 @@ def resolve_model_device_map(config, device_map, model_cls=None, trust_remote_co
     with init_empty_weights():
         empty_model = cls.from_config(config, trust_remote_code=trust_remote_code)
 
-    if hasattr(empty_model.model, "language_model"):
-        prefix = "model.language_model"
-        text_model = empty_model.model.language_model
-    else:
-        prefix = "model"
-        text_model = empty_model.model
+    cpu_paths = {
+        name
+        for name, mod in empty_model.named_modules()
+        if name.endswith("ple.ple_embedding.ngram_embedding") and isinstance(mod, torch.nn.Embedding)
+    }
+    if not cpu_paths:
+        return device_map
 
     custom_map = {}
-    for name, _ in empty_model.model.named_children():
-        if name not in ("layers", "language_model"):
-            custom_map[f"model.{name}"] = 0
-    if hasattr(empty_model.model, "language_model"):
-        for name, _ in text_model.named_children():
-            if name != "layers":
-                custom_map[f"{prefix}.{name}"] = 0
-    if hasattr(empty_model, "lm_head"):
-        custom_map["lm_head"] = 0
 
-    for i, layer in enumerate(text_model.layers):
-        if hasattr(layer, "ple"):
-            for sub_name, _ in layer.named_children():
-                if sub_name == "ple":
-                    for ple_sub, _ in layer.ple.named_children():
-                        if ple_sub == "ple_embedding":
-                            for emb_name, _ in layer.ple.ple_embedding.named_parameters():
-                                custom_map[f"{prefix}.layers.{i}.ple.ple_embedding.{emb_name}"] = "cpu"
-                            for buf_name, _ in layer.ple.ple_embedding.named_buffers():
-                                custom_map[f"{prefix}.layers.{i}.ple.ple_embedding.{buf_name}"] = 0
-                        else:
-                            custom_map[f"{prefix}.layers.{i}.ple.{ple_sub}"] = 0
-                else:
-                    custom_map[f"{prefix}.layers.{i}.{sub_name}"] = 0
-        else:
-            custom_map[f"{prefix}.layers.{i}"] = 0
+    def _walk(module, prefix=""):
+        if prefix in cpu_paths:
+            for param_name, _ in module.named_parameters(recurse=False):
+                custom_map[f"{prefix}.{param_name}"] = "cpu"
+            for buffer_name, _ in module.named_buffers(recurse=False):
+                custom_map[f"{prefix}.{buffer_name}"] = "cpu"
+            return
+        if prefix and not any(path.startswith(f"{prefix}.") for path in cpu_paths):
+            custom_map[prefix] = 0
+            return
+        for child_name, child in module.named_children():
+            _walk(child, f"{prefix}.{child_name}" if prefix else child_name)
+        for param_name, _ in module.named_parameters(recurse=False):
+            custom_map[f"{prefix}.{param_name}" if prefix else param_name] = 0
+        for buffer_name, _ in module.named_buffers(recurse=False):
+            custom_map[f"{prefix}.{buffer_name}" if prefix else buffer_name] = 0
 
+    _walk(empty_model)
     return custom_map
 
 
