@@ -3,9 +3,9 @@
 @author:ZhuangXialie(1832963123@qq.com)
 @description: validata the dataset
 """
-import json
-
 import argparse
+import json
+import sys
 
 
 def validate_jsonl(file_path):
@@ -16,34 +16,43 @@ def validate_jsonl(file_path):
         valid_lines = 0
         total_lines = 0
         for line in file:
-            total_lines += 1
             line_number += 1
+            if not line.strip():
+                continue
+            total_lines += 1
             try:
                 # 尝试解析JSON
                 data = json.loads(line)
+                if not isinstance(data, dict):
+                    print(f"第 {line_number} 行: JSON 顶层应为对象(dict)，请检查格式。\n")
+                    continue
 
                 # 检查是否包含 'conversations' 键
                 if 'conversations' not in data:
                     print(f"第 {line_number} 行: 缺少 'conversations' 键，请检查格式。\n")
                     continue
 
-                # 检查 'conversations' 是否为列表
+                # 检查 'conversations' 是否为非空列表
                 conversations = data['conversations']
-                if not isinstance(conversations, list):
-                    print(f"第 {line_number} 行: 'conversations' 应为列表格式，请检查。\n")
+                if not isinstance(conversations, list) or len(conversations) == 0:
+                    print(f"第 {line_number} 行: 'conversations' 应为非空列表格式，请检查。\n")
                     continue
 
                 # 检查每个对话是否包含 'from' 和 'value' 键
                 conversation_valid = True
                 for conv in conversations:
+                    if not isinstance(conv, dict):
+                        print(f"第 {line_number} 行: 对话项应为对象(dict)，请检查格式。\n")
+                        conversation_valid = False
+                        continue
                     if 'from' not in conv or 'value' not in conv:
                         print(f"第 {line_number} 行: 缺少 'from' 或 'value' 键，请检查对话格式。\n")
                         conversation_valid = False
                         continue
 
-                    # 检查 'from' 字段的值是否为 'human' 或 'gpt'
+                    # 检查 'from' 字段的值是否为 'system'、'human' 或 'gpt'
                     if conv['from'] not in ['system', 'human', 'gpt']:
-                        print(f"第 {line_number} 行: 'from' 字段的值无效，应为 'human' 或 'gpt'。\n")
+                        print(f"第 {line_number} 行: 'from' 字段的值无效，应为 'system'、'human' 或 'gpt'。\n")
                         conversation_valid = False
 
                 if conversation_valid:
@@ -58,8 +67,9 @@ def validate_jsonl(file_path):
 
     if valid_lines == total_lines:
         print("恭喜！所有行的格式都正确。")
-    else:
-        print("请根据提示检查并修复无效的行。")
+        return True
+    print("请根据提示检查并修复无效的行。")
+    return False
 
 
 if __name__ == "__main__":
@@ -70,4 +80,5 @@ if __name__ == "__main__":
     file_path = args.file_path
     print(f"正在检查文件: {file_path}")
 
-    validate_jsonl(file_path)
+    if not validate_jsonl(file_path):
+        sys.exit(1)
